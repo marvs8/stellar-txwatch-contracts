@@ -247,6 +247,85 @@ impl WatcherRegistry {
         Ok(())
     }
 
+    /// Atomically replace `old_watcher` with `new_watcher` in a single transaction.
+    ///
+    /// Useful for key rotation: the old address is deauthorized and the new one
+    /// is authorized with no gap between them.
+    ///
+    /// Returns `Err(Unauthorized)` if `old_watcher` is not currently registered.
+    /// If `new_watcher` is already registered the swap still succeeds (idempotent
+    /// on the new side) and `old_watcher` is removed.
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `admin`, who must be an
+    /// existing admin.
+    ///
+    /// # Events
+    /// Emits `("watcher", "remove")` for `old_watcher` and
+    /// `("watcher", "register")` for `new_watcher`.
+    pub fn replace_watcher(
+        env: Env,
+        admin: Address,
+        old_watcher: Address,
+        new_watcher: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::assert_admin(&env, &admin)?;
+
+        let watchers = Self::load_watchers(&env);
+
+        // Verify old_watcher is registered
+        let mut found = false;
+        for i in 0..watchers.len() {
+            if watchers.get(i).unwrap() == old_watcher {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(ContractError::Unauthorized);
+        }
+
+        // Build updated list: swap old for new (skip old, add new if not present)
+        let mut updated: Vec<Address> = vec![&env];
+        let mut new_already_present = false;
+        for i in 0..watchers.len() {
+            let w = watchers.get(i).unwrap();
+            if w == old_watcher {
+                // skip — being replaced
+            } else {
+                if w == new_watcher {
+                    new_already_present = true;
+                }
+                updated.push_back(w);
+            }
+        }
+        if !new_already_present {
+            updated.push_back(new_watcher.clone());
+        }
+
+        env.storage().instance().set(&DataKey::Watchers, &updated);
+
+        // Count stays the same when new_watcher was already present (net -1),
+        // otherwise it's a pure swap (net 0).
+        if new_already_present {
+            Self::decrement_watcher_count(&env);
+        }
+
+        env.events().publish(
+            (symbol_short!("watcher"), symbol_short!("remove")),
+            old_watcher,
+        );
+        if !new_already_present {
+            env.events().publish(
+                (symbol_short!("watcher"), symbol_short!("register")),
+                new_watcher,
+            );
+        }
+
+        Ok(())
+    }
+
     /// Check if an address is an authorized watcher.
     ///
     /// Renamed from `is_authorized` for clarity in cross-contract call contexts —
@@ -468,20 +547,13 @@ mod tests {
     // 3b. transfer_admin emits an event
     #[test]
     fn test_transfer_admin_emits_event() {
+        use soroban_sdk::testutils::Events as _;
         let (env, admin, client) = setup();
         let new_admin = Address::generate(&env);
 
-        client.transfer_admin(&admin, &new_admin).unwrap();
+        client.transfer_admin(&admin, &new_admin);
 
-        let events = env.events().all();
-        // Find the transfer event
-        let found = events.iter().any(|e| {
-            // topics are (symbol "admin", symbol "transfer")
-            // we just verify at least one event was emitted after transfer
-            let _ = e;
-            true
-        });
-        assert!(found);
+        assert!(!env.events().all().is_empty());
     }
 
     // 4. Unauthorized register rejected
@@ -606,7 +678,7 @@ mod tests {
     #[test]
     fn test_get_admin() {
         let (_env, admin, client) = setup();
-        assert_eq!(client.get_admin().unwrap(), admin);
+        assert_eq!(client.get_admin(), admin);
     }
 
     #[test]
@@ -677,7 +749,7 @@ mod tests {
     // 14. clear_all_watchers on empty list is a no-op (does not error)
     #[test]
     fn test_clear_all_watchers_empty() {
-        let (env, admin, client) = setup();
+        let (_env, admin, client) = setup();
 
         assert_eq!(
             client.try_clear_all_watchers(&admin).unwrap(),
@@ -734,7 +806,7 @@ mod tests {
         client.try_add_admin(&admin, &second_admin).unwrap();
         client.try_add_admin(&admin, &second_admin).unwrap();
 
-        assert_eq!(client.get_admins().unwrap().len(), 2);
+        assert_eq!(client.get_admins().len(), 2);
     }
 
     // 15. remove_admin — removed admin loses privileges
@@ -762,7 +834,7 @@ mod tests {
     // 16. remove_admin — cannot remove the last admin
     #[test]
     fn test_remove_last_admin_rejected() {
-        let (env, admin, client) = setup();
+        let (_env, admin, client) = setup();
 
         assert_eq!(
             client
@@ -781,7 +853,7 @@ mod tests {
 
         client.try_add_admin(&admin, &second_admin).unwrap();
 
-        let admins = client.get_admins().unwrap();
+        let admins = client.get_admins();
         assert_eq!(admins.len(), 2);
     }
 
@@ -819,23 +891,24 @@ mod tests {
     // 20. add_admin emits event
     #[test]
     fn test_add_admin_emits_event() {
+        use soroban_sdk::testutils::Events as _;
         let (env, admin, client) = setup();
         let second_admin = Address::generate(&env);
 
-        client.add_admin(&admin, &second_admin).unwrap();
+        client.add_admin(&admin, &second_admin);
 
-        // At least one event was emitted (the add event)
         assert!(!env.events().all().is_empty());
     }
 
     // 21. remove_admin emits event
     #[test]
     fn test_remove_admin_emits_event() {
+        use soroban_sdk::testutils::Events as _;
         let (env, admin, client) = setup();
         let second_admin = Address::generate(&env);
 
-        client.add_admin(&admin, &second_admin).unwrap();
-        client.remove_admin(&admin, &second_admin).unwrap();
+        client.add_admin(&admin, &second_admin);
+        client.remove_admin(&admin, &second_admin);
 
         assert!(!env.events().all().is_empty());
     }
@@ -843,11 +916,12 @@ mod tests {
     // 22. remove_watcher emits event
     #[test]
     fn test_remove_watcher_emits_event() {
+        use soroban_sdk::testutils::Events as _;
         let (env, admin, client) = setup();
         let watcher = Address::generate(&env);
 
-        client.register_watcher(&admin, &watcher).unwrap();
-        client.remove_watcher(&admin, &watcher).unwrap();
+        client.register_watcher(&admin, &watcher);
+        client.remove_watcher(&admin, &watcher);
 
         assert!(!env.events().all().is_empty());
     }
@@ -855,31 +929,29 @@ mod tests {
     // 23. remove_watcher event has the correct topic and data shape
     #[test]
     fn test_remove_watcher_event_shape() {
-        use soroban_sdk::{symbol_short, testutils::Events as _};
+        use soroban_sdk::{symbol_short, testutils::Events as _, IntoVal};
 
         let (env, admin, client) = setup();
         let watcher = Address::generate(&env);
 
-        client.register_watcher(&admin, &watcher).unwrap();
-        client.remove_watcher(&admin, &watcher).unwrap();
+        client.register_watcher(&admin, &watcher);
+        client.remove_watcher(&admin, &watcher);
 
         let events = env.events().all();
-        // Find the watcher.remove event (last event emitted)
-        let remove_event = events
-            .iter()
-            .find(|(_, topics, _)| {
-                // topics is a Vec<Val>; check the two symbol topics
-                topics.len() == 2
-            });
+        let remove_event = events.iter().find(|(_, topics, _)| topics.len() == 2);
         assert!(remove_event.is_some(), "expected a watcher.remove event");
 
-        // Verify the exact topic and data shape as specified in docs/events.md:
-        //   Topic 0: Symbol("watcher")
-        //   Topic 1: Symbol("remove")
-        //   Data:    watcher: Address
         let (_, topics, data) = remove_event.unwrap();
-        assert_eq!(topics.get(0).unwrap(), symbol_short!("watcher").into());
-        assert_eq!(topics.get(1).unwrap(), symbol_short!("remove").into());
+        let watcher_sym: soroban_sdk::Val = symbol_short!("watcher").into_val(&env);
+        let remove_sym: soroban_sdk::Val = symbol_short!("remove").into_val(&env);
+        assert_eq!(
+            topics.get(0).unwrap().get_payload(),
+            watcher_sym.get_payload()
+        );
+        assert_eq!(
+            topics.get(1).unwrap().get_payload(),
+            remove_sym.get_payload()
+        );
         let emitted_watcher: Address = soroban_sdk::FromVal::from_val(&env, &data);
         assert_eq!(emitted_watcher, watcher);
     }
@@ -887,20 +959,20 @@ mod tests {
     // 24. remove_watcher on a non-registered address is a no-op — no event emitted
     #[test]
     fn test_remove_watcher_not_registered_no_event() {
-        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::{symbol_short, testutils::Events as _, IntoVal};
 
         let (env, admin, client) = setup();
         let stranger = Address::generate(&env);
 
-        // stranger was never registered — remove should succeed silently
-        client.remove_watcher(&admin, &stranger).unwrap();
+        client.remove_watcher(&admin, &stranger);
 
-        // The only event should be the admin.init from setup(); no watcher.remove
         let events = env.events().all();
+        let watcher_sym: soroban_sdk::Val = symbol_short!("watcher").into_val(&env);
+        let remove_sym: soroban_sdk::Val = symbol_short!("remove").into_val(&env);
         let has_remove = events.iter().any(|(_, topics, _)| {
             topics.len() == 2
-                && topics.get(0).unwrap() == symbol_short!("watcher").into()
-                && topics.get(1).unwrap() == symbol_short!("remove").into()
+                && topics.get(0).unwrap().get_payload() == watcher_sym.get_payload()
+                && topics.get(1).unwrap().get_payload() == remove_sym.get_payload()
         });
         assert!(!has_remove, "no watcher.remove event expected for unregistered watcher");
     }
@@ -912,13 +984,138 @@ mod tests {
         let w1 = Address::generate(&env);
         let w2 = Address::generate(&env);
 
-        client.register_watcher(&admin, &w1).unwrap();
-        client.register_watcher(&admin, &w2).unwrap();
+        client.register_watcher(&admin, &w1);
+        client.register_watcher(&admin, &w2);
         assert_eq!(client.get_watcher_count(), 2);
 
-        client.remove_watcher(&admin, &w1).unwrap();
+        client.remove_watcher(&admin, &w1);
         assert_eq!(client.get_watcher_count(), 1);
 
-        client.remove_watcher(&admin, &w2).unwrap();
+        client.remove_watcher(&admin, &w2);
         assert_eq!(client.get_watcher_count(), 0);
     }
+
+    // ── replace_watcher tests ─────────────────────────────────────────────────
+
+    // 26. Happy path — old deauthorized, new authorized, count unchanged
+    #[test]
+    fn test_replace_watcher_happy_path() {
+        let (env, admin, client) = setup();
+        let old = Address::generate(&env);
+        let new = Address::generate(&env);
+
+        client.register_watcher(&admin, &old);
+        assert_eq!(client.get_watcher_count(), 1);
+
+        assert_eq!(client.try_replace_watcher(&admin, &old, &new).unwrap(), Ok(()));
+
+        assert!(!client.is_watcher_authorized(&old));
+        assert!(client.is_watcher_authorized(&new));
+        assert_eq!(client.get_watcher_count(), 1);
+    }
+
+    // 27. replace_watcher rejects non-admin
+    #[test]
+    fn test_replace_watcher_unauthorized() {
+        let (env, admin, client) = setup();
+        let old = Address::generate(&env);
+        let new = Address::generate(&env);
+        let attacker = Address::generate(&env);
+
+        client.register_watcher(&admin, &old);
+
+        assert_eq!(
+            client.try_replace_watcher(&attacker, &old, &new).unwrap_err().unwrap(),
+            ContractError::Unauthorized
+        );
+    }
+
+    // 28. replace_watcher returns Unauthorized when old_watcher not registered
+    #[test]
+    fn test_replace_watcher_old_not_registered() {
+        let (env, admin, client) = setup();
+        let ghost = Address::generate(&env);
+        let new = Address::generate(&env);
+
+        assert_eq!(
+            client.try_replace_watcher(&admin, &ghost, &new).unwrap_err().unwrap(),
+            ContractError::Unauthorized
+        );
+    }
+
+    // 29. replace_watcher when new_watcher already registered — old removed, count decrements
+    #[test]
+    fn test_replace_watcher_new_already_registered() {
+        let (env, admin, client) = setup();
+        let old = Address::generate(&env);
+        let new = Address::generate(&env);
+
+        client.register_watcher(&admin, &old);
+        client.register_watcher(&admin, &new);
+        assert_eq!(client.get_watcher_count(), 2);
+
+        assert_eq!(client.try_replace_watcher(&admin, &old, &new).unwrap(), Ok(()));
+
+        assert!(!client.is_watcher_authorized(&old));
+        assert!(client.is_watcher_authorized(&new));
+        assert_eq!(client.get_watcher_count(), 1);
+    }
+
+    // 30. replace_watcher emits remove and register events
+    #[test]
+    fn test_replace_watcher_emits_events() {
+        use soroban_sdk::{symbol_short, testutils::Events as _, IntoVal};
+
+        let (env, admin, client) = setup();
+        let old = Address::generate(&env);
+        let new = Address::generate(&env);
+
+        client.register_watcher(&admin, &old);
+        client.replace_watcher(&admin, &old, &new);
+
+        let events = env.events().all();
+        let watcher_sym: soroban_sdk::Val = symbol_short!("watcher").into_val(&env);
+        let remove_sym: soroban_sdk::Val = symbol_short!("remove").into_val(&env);
+        let register_sym: soroban_sdk::Val = symbol_short!("register").into_val(&env);
+
+        let has_remove = events.iter().any(|(_, topics, data)| {
+            topics.len() == 2
+                && topics.get(0).unwrap().get_payload() == watcher_sym.get_payload()
+                && topics.get(1).unwrap().get_payload() == remove_sym.get_payload()
+                && {
+                    let addr: Address = soroban_sdk::FromVal::from_val(&env, &data);
+                    addr == old
+                }
+        });
+        let has_register = events.iter().any(|(_, topics, data)| {
+            topics.len() == 2
+                && topics.get(0).unwrap().get_payload() == watcher_sym.get_payload()
+                && topics.get(1).unwrap().get_payload() == register_sym.get_payload()
+                && {
+                    let addr: Address = soroban_sdk::FromVal::from_val(&env, &data);
+                    addr == new
+                }
+        });
+        assert!(has_remove, "expected watcher.remove event for old_watcher");
+        assert!(has_register, "expected watcher.register event for new_watcher");
+    }
+
+    // 31. replace_watcher preserves other watchers in the list
+    #[test]
+    fn test_replace_watcher_preserves_others() {
+        let (env, admin, client) = setup();
+        let w1 = Address::generate(&env);
+        let w2 = Address::generate(&env);
+        let w3 = Address::generate(&env);
+
+        client.register_watcher(&admin, &w1);
+        client.register_watcher(&admin, &w2);
+        client.register_watcher(&admin, &w3);
+
+        client.replace_watcher(&admin, &w2, &Address::generate(&env));
+
+        assert!(client.is_watcher_authorized(&w1));
+        assert!(client.is_watcher_authorized(&w3));
+        assert_eq!(client.get_watcher_count(), 3);
+    }
+}
